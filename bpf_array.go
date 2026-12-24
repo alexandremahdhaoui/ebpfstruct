@@ -37,46 +37,12 @@ var (
 	ErrCreatingNewArray        = errors.New("creating new array")
 )
 
-// -------------------------------------------------------------------
-// -- BPF ARRAY
-// -------------------------------------------------------------------
-
-// Wraps bpf objects with a convenient interface for testing.
 type Array[T any] interface {
-	// Done returns a channel that's closed when work done on behalf of this
-	// interface has been gracefully terminated.
 	Done() <-chan struct{}
-
-	// -- Set all values of the BPF map to the one of the input map.
-	//	  - DELETE all entries in the *ebpf.Map that have index > newLen.
-	//	  - UPDATE_BATCH all entries with index in the interval [0, newLen].
-	// -- Set new length if changed:
-	//	  - SET a.length.
-	//	  - a.oldLen = newLen.
 	Set(values []T) error
-
-	// SetAndDeferSwitchover updates the passive internal map but does
-	// not perform the switchover.
-	//
-	// It allows users to "pseudo-atomically" update multiple BPF data
-	// structures from the bpf-program point of view, by sharing the same
-	// "activePointer" bpf variable with multiple BPF data structures.
-	//
-	// SetAndDeferSwitchover returns a function that can be called once to
-	// perform the switchover.
-	// The returned function can only be called once.
-	// Please note that the returned function will retry if errors are
-	// encountered.
-	//
-	// The deferable switchover function must be called, even if the same
-	// "activePointer" bpf variable is used for multiple data structures.
-	// The deferable switchover function must be called because it updates
-	// internal variables in userspace.
 	SetAndDeferSwitchover(values []T) (func(), error)
 }
 
-// doneCh is a channel used to notify the bpf data structures or bpf
-// program has been closed and they can no longer be used.
 func NewArray[T any](
 	a, b *ebpf.Map,
 	aLen, bLen *ebpf.Variable,
@@ -101,48 +67,18 @@ func NewArray[T any](
 }
 
 type bpfArray[T any] struct {
-	// The idea is to internally use 2 BPF maps for each data structure and
-	// when updating 1 BPFArray or 1 BPFMap, we update the internal BPF map
-	// that is not currently being used by the BPF program.
-	//
-	// The BPF program will check a variable that will let it know which map
-	// to read from.
-	//
-	// This is a sort of a blue/green deployment of the new data structure.
-	// This solution simplifies error handling as it ensures the whole data
-	// structure is atomically updated from the bpf program point of view.
-	//
-	// a & b are the internal maps, either one or the other is in the active
-	// state while the other one is in passive state.
-	// The userland program will update data structures in passive states and
-	// perform a switchover to "notify" the BPF program which map is in active
-	// state.
-	a, b kernelMap
-
-	// the bpf variable storing the length of the respective a or b map.
-	aLen, bLen kernelVariable
-	// We save a few syscalls by caching `{a,b}len` instead of reading the bpf
-	// variable.
+	a, b                 kernelMap
+	aLen, bLen           kernelVariable
 	aLenCache, bLenCache uint32
-
-	// activePointer must be defined in the bpf program as __u8.
-	// - When set to 0, the "active map" is `a` & the "active length" is `aLen`.
-	// - When set to 1, the "active map" is `b` & the "active length" is `bLen`.
-	activePointer kernelVariable
-	// We save a few syscalls by caching `activePointer` value instead of reading
-	// the bpf variable.
-	activePointerCache uint8
-
-	// doneCh is a channel used to notify the bpf data structures or bpf
-	// program has been closed and they can no longer be used.
-	doneCh <-chan struct{}
+	activePointer        kernelVariable
+	activePointerCache   uint8
+	doneCh               <-chan struct{}
 }
 
 func (arr *bpfArray[T]) Done() <-chan struct{} {
 	return arr.doneCh
 }
 
-// Set implements BPFMap.
 func (arr *bpfArray[T]) Set(values []T) error {
 	if err := arr.set(values); err != nil {
 		return err
@@ -174,7 +110,6 @@ func (arr *bpfArray[T]) SetAndDeferSwitchover(values []T) (func(), error) {
 	}), nil
 }
 
-// set performs at most 2 syscalls
 func (arr *bpfArray[T]) set(values []T) error {
 	keys := make([]uint32, len(values))
 	for i := range len(values) {
@@ -183,10 +118,6 @@ func (arr *bpfArray[T]) set(values []T) error {
 
 	passiveMap := arr.getPassiveMap()
 
-	// -- UPDATE_BATCH
-	// Only BPF_ANY is supported, hence UPDATE_BATCH is in fact a PUT operation.
-	// - https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1981
-	// - https://github.com/torvalds/linux/blob/master/kernel/bpf/arraymap.c#L888
 	if _, err := passiveMap.BatchUpdate(keys, values, nil); err != nil {
 		if !errors.Is(err, ebpf.ErrNotSupported) {
 			return err
@@ -201,9 +132,6 @@ func (arr *bpfArray[T]) set(values []T) error {
 	oldLen := arr.getPassiveLenFromCache()
 	newLen := uint32(len(values))
 
-	// -- ZERO OUT stale entries in the *ebpf.Map that have index >= newLen.
-	// BPF_MAP_TYPE_ARRAY does not support BatchDelete (kernel returns
-	// ENOTSUPP). Instead, overwrite stale slots with zero-valued entries.
 	if oldLen > newLen {
 		keys := make([]uint32, 0, oldLen-newLen)
 		zeroValues := make([]T, 0, oldLen-newLen)
@@ -224,7 +152,6 @@ func (arr *bpfArray[T]) set(values []T) error {
 		}
 	}
 
-	// Update length
 	if err := arr.setPassiveLen(newLen); err != nil {
 		return err
 	}
