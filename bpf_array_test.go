@@ -44,6 +44,48 @@ func (m *memoryArray) Put(key, value any) error {
 	return nil
 }
 
+func TestTheActiveArrayStaysUnchangedUntilTheSwitchover(t *testing.T) {
+	for name, batchSupported := range map[string]bool{
+		"the kernel supports batches":          true,
+		"the kernel supports only single keys": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &memoryArray{slots: make([]string, 3), batchSupported: batchSupported}
+			b := &memoryArray{slots: make([]string, 3), batchSupported: batchSupported}
+			activePointer := &memoryVariable{value: uint8(0)}
+			aLen, bLen := &memoryVariable{}, &memoryVariable{}
+			backends := &bpfArray[string]{a: a, b: b, aLen: aLen, bLen: bLen, activePointer: activePointer}
+			active := func() (*memoryArray, *memoryVariable) {
+				if activePointer.value == uint8(0) {
+					return a, aLen
+				}
+				return b, bLen
+			}
+
+			if err := backends.Set([]string{"first", "second", "third"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, values := range [][]string{{"fourth"}, {"fifth", "sixth"}, {}} {
+				slots, length := active()
+				slotsBefore, lengthBefore := slices.Clone(slots.slots), length.value
+				switchover, err := backends.SetAndDeferSwitchover(values)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(slots.slots, slotsBefore) || length.value != lengthBefore {
+					t.Errorf("before the switchover to %q the active array changed from %q to %q", values, slotsBefore, slots.slots)
+				}
+
+				switchover()
+				slots, length = active()
+				if !slices.Equal(slots.slots[:len(values)], values) || length.value != uint32(len(values)) {
+					t.Errorf("after the switchover the active array holds %q with the length %v and not %q", slots.slots, length.value, values)
+				}
+			}
+		})
+	}
+}
+
 func TestASwitchoverClearsEverySlotBehindTheNewValues(t *testing.T) {
 	const slotCount = 6
 	for name, batchSupported := range map[string]bool{
