@@ -17,7 +17,9 @@ package ebpfstruct
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -69,6 +71,18 @@ type Map[K comparable, V any] interface {
 	SetAndDeferSwitchover(newMap map[K]V) (func(), error)
 }
 
+type kernelMap interface {
+	BatchUpdate(keys, values any, opts *ebpf.BatchOptions) (int, error)
+	BatchDelete(keys any, opts *ebpf.BatchOptions) (int, error)
+	Put(key, value any) error
+	Delete(key any) error
+	NextKey(key, nextKeyOut any) error
+}
+
+type kernelVariable interface {
+	Set(value any) error
+}
+
 type bpfMap[K comparable, V any] struct {
 	// The idea is to internally use 2 BPF maps for each data structure and
 	// when updating 1 BPFArray or 1 BPFMap, we update the internal BPF map
@@ -86,19 +100,14 @@ type bpfMap[K comparable, V any] struct {
 	// The userland program will update data structures in passive states and
 	// perform a switchover to "notify" the BPF program which map is in active
 	// state.
-	a, b *ebpf.Map
+	a, b kernelMap
 
-	// holds keys of each maps.
-	aKeysCache, bKeysCache map[K]struct{}
-	// the bpf variable storing the length of the respective a or b map.
-	// We don't need to cache {a,b}Len as they can safely be retrieved from
-	// from {a,b}KeysCache.
-	aLen, bLen *ebpf.Variable
+	aLen, bLen kernelVariable
 
 	// activePointer must be defined in the bpf program as __u8.
 	// - When set to 0, the "active map" is `a` & the "active length" is `aLen`.
 	// - When set to 1, the "active map" is `b` & the "active length" is `bLen`.
-	activePointer *ebpf.Variable
+	activePointer kernelVariable
 	// We save a few syscalls by caching `activePointer` value instead of reading
 	// the bpf variable.
 	activePointerCache uint8
@@ -123,8 +132,6 @@ func NewMap[K comparable, V any](
 	return &bpfMap[K, V]{
 		a:                  a,
 		b:                  b,
-		aKeysCache:         make(map[K]struct{}),
-		bKeysCache:         make(map[K]struct{}),
 		aLen:               aLen,
 		bLen:               bLen,
 		activePointer:      activePointer,
@@ -205,50 +212,25 @@ func (m *bpfMap[K, V]) SetAndDeferSwitchover(newMap map[K]V) (func(), error) {
 	}), nil
 }
 
-// set performs at most 2 syscalls.
 func (m *bpfMap[K, V]) set(newMap map[K]V) error {
 	passiveMap := m.getPassiveMap()
-	activeKeys := m.getActiveKeysFromCache()
 
-	newLen := uint32(len(newMap))
-	oldLen := uint32(len(activeKeys))
-
-	newKeys := make(map[K]struct{}, newLen)
-	oldKeys := make(map[K]struct{}, oldLen)
-
-	// Because we mutate the oldKeys map below, we must copy
-	// oldKeys in order to avoid side-effects on retry after
-	// an error occured.
-	for k := range activeKeys {
-		oldKeys[k] = struct{}{}
-	}
-
-	keys := make([]K, 0)
-	values := make([]V, 0)
-	toDelete := make([]K, 0)
-
-	// for each key-value pairs in the new map:
-	// - we set the encountered key in the set of new keys.
-	// - if the key is not in the old map, we add the pair in the "putBucket".
-	// - else we:
-	//		- set the key in the "updateKeys" slice.
-	//		- set the value in the "updateValues" slice.
-	//      - delete the key from the set of old keys. (it will be used to delete old keys)
+	keys := make([]K, 0, len(newMap))
+	values := make([]V, 0, len(newMap))
 	for k, v := range newMap {
-		newKeys[k] = struct{}{}
-
 		keys = append(keys, k)
 		values = append(values, v)
-		delete(oldKeys, k)
 	}
 
-	// -- iterate over old keys that does not exist in the new map.
-	for k := range oldKeys {
-		toDelete = append(toDelete, k)
+	storedKeys, err := keysOf[K](passiveMap)
+	if err != nil {
+		return err
 	}
+	toDelete := slices.DeleteFunc(storedKeys, func(k K) bool {
+		_, isWanted := newMap[k]
+		return isWanted
+	})
 
-	// -- DELETE_BATCH
-	// Delete entries first to avoid exceeding max map size.
 	if len(toDelete) > 0 {
 		if _, err := passiveMap.BatchDelete(toDelete, nil); err != nil {
 			if !errors.Is(err, ebpf.ErrNotSupported) {
@@ -282,15 +264,26 @@ func (m *bpfMap[K, V]) set(newMap map[K]V) error {
 		}
 	}
 
-	// -- set new map length
-	if err := m.setPassiveLen(newLen); err != nil {
-		return err
+	return m.setPassiveLen(uint32(len(newMap)))
+}
+
+func keysOf[K comparable](stored kernelMap) ([]K, error) {
+	var (
+		keys     []K
+		previous any
+	)
+	for {
+		var key K
+		err := stored.NextKey(previous, &key)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return keys, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("listing the keys of the passive map: %w", err)
+		}
+		keys = append(keys, key)
+		previous = key
 	}
-
-	// -- cache new keys
-	m.cachePassiveKeys(newKeys)
-
-	return nil
 }
 
 func (m *bpfMap[K, V]) switchover() error {
@@ -302,25 +295,18 @@ func (m *bpfMap[K, V]) switchover() error {
 	return nil
 }
 
-func (m *bpfMap[K, V]) getActiveMap() *ebpf.Map {
+func (m *bpfMap[K, V]) getActiveMap() kernelMap {
 	if m.activePointerCache == 0 {
 		return m.a
 	}
 	return m.b
 }
 
-func (m *bpfMap[K, V]) getPassiveMap() *ebpf.Map {
+func (m *bpfMap[K, V]) getPassiveMap() kernelMap {
 	if m.activePointerCache == 0 {
 		return m.b
 	}
 	return m.a
-}
-
-func (m *bpfMap[K, V]) getActiveKeysFromCache() map[K]struct{} {
-	if m.activePointerCache == 0 {
-		return m.aKeysCache
-	}
-	return m.bKeysCache
 }
 
 func (m *bpfMap[K, V]) setPassiveLen(newLen uint32) error {
@@ -334,12 +320,4 @@ func (m *bpfMap[K, V]) setPassiveLen(newLen uint32) error {
 		return err
 	}
 	return nil
-}
-
-func (m *bpfMap[K, V]) cachePassiveKeys(newKeys map[K]struct{}) {
-	if m.activePointerCache == 0 {
-		m.bKeysCache = newKeys
-		return
-	}
-	m.aKeysCache = newKeys
 }
