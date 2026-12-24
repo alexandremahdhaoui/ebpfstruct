@@ -117,10 +117,10 @@ type bpfArray[T any] struct {
 	// The userland program will update data structures in passive states and
 	// perform a switchover to "notify" the BPF program which map is in active
 	// state.
-	a, b *ebpf.Map
+	a, b kernelMap
 
 	// the bpf variable storing the length of the respective a or b map.
-	aLen, bLen *ebpf.Variable
+	aLen, bLen kernelVariable
 	// We save a few syscalls by caching `{a,b}len` instead of reading the bpf
 	// variable.
 	aLenCache, bLenCache uint32
@@ -128,7 +128,7 @@ type bpfArray[T any] struct {
 	// activePointer must be defined in the bpf program as __u8.
 	// - When set to 0, the "active map" is `a` & the "active length" is `aLen`.
 	// - When set to 1, the "active map" is `b` & the "active length" is `bLen`.
-	activePointer *ebpf.Variable
+	activePointer kernelVariable
 	// We save a few syscalls by caching `activePointer` value instead of reading
 	// the bpf variable.
 	activePointerCache uint8
@@ -198,7 +198,7 @@ func (arr *bpfArray[T]) set(values []T) error {
 		}
 	}
 
-	oldLen := arr.getActiveLenFromCache()
+	oldLen := arr.getPassiveLenFromCache()
 	newLen := uint32(len(values))
 
 	// -- ZERO OUT stale entries in the *ebpf.Map that have index >= newLen.
@@ -241,18 +241,18 @@ func (arr *bpfArray[T]) switchover() error {
 	return nil
 }
 
-func (arr *bpfArray[T]) getPassiveMap() *ebpf.Map {
+func (arr *bpfArray[T]) getPassiveMap() kernelMap {
 	if arr.activePointerCache == 0 {
 		return arr.b
 	}
 	return arr.a
 }
 
-func (arr *bpfArray[T]) getActiveLenFromCache() uint32 {
+func (arr *bpfArray[T]) getPassiveLenFromCache() uint32 {
 	if arr.activePointerCache == 0 {
-		return arr.aLenCache
+		return arr.bLenCache
 	}
-	return arr.bLenCache
+	return arr.aLenCache
 }
 
 func (arr *bpfArray[T]) setPassiveLen(newLen uint32) error {
