@@ -28,46 +28,11 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// -------------------------------------------------------------------
-// -- BPF MAP
-// -------------------------------------------------------------------
-
-// Wraps bpf objects with a convenient interface for testing.
 type Map[K comparable, V any] interface {
-	// Done returns a channel that's closed when work done on behalf of this
-	// interface has been gracefully terminated.
 	Done() <-chan struct{}
-
-	// Update in batch a set of entries in the ACTIVE map.
-	// This method does not perform a switchover.
-	// This method mutates the ACTIVE map.
 	BatchUpdate(kv map[K]V) error
-
-	// Delete in batch a set of keys from the ACTIVE map.
-	// This method does not perform a switchover.
-	// This method mutates the ACTIVE map.
 	BatchDelete([]K) error
-
-	// Set all values of the BPF map to the one of the input map.
 	Set(newMap map[K]V) error
-
-	// SetAndDeferSwitchover updates the passive internal map but does
-	// not perform the switchover.
-	//
-	// It allows users to "pseudo-atomically" update multiple BPF data
-	// structures from the bpf-program point of view, by sharing the same
-	// "activePointer" bpf variable with multiple BPF data structures.
-	//
-	// SetAndDeferSwitchover returns a function that can be called once to
-	// perform the switchover.
-	// The returned function can only be called once.
-	// Please note that the returned function will retry if errors are
-	// encountered.
-	//
-	// The deferable switchover function must be called, even if the same
-	// "activePointer" bpf variable is used for multiple data structures.
-	// The deferable switchover function must be called because it updates
-	// internal variables in userspace.
 	SetAndDeferSwitchover(newMap map[K]V) (func(), error)
 }
 
@@ -84,41 +49,13 @@ type kernelVariable interface {
 }
 
 type bpfMap[K comparable, V any] struct {
-	// The idea is to internally use 2 BPF maps for each data structure and
-	// when updating 1 BPFArray or 1 BPFMap, we update the internal BPF map
-	// that is not currently being used by the BPF program.
-	//
-	// The BPF program will check a variable that will let it know which map
-	// to read from.
-	//
-	// This is a sort of a blue/green deployment of the new data structure.
-	// This solution simplifies error handling as it ensures the whole data
-	// structure is atomically updated from the bpf program point of view.
-	//
-	// a & b are the internal maps, either one or the other is in the active
-	// state while the other one is in passive state.
-	// The userland program will update data structures in passive states and
-	// perform a switchover to "notify" the BPF program which map is in active
-	// state.
-	a, b kernelMap
-
-	aLen, bLen kernelVariable
-
-	// activePointer must be defined in the bpf program as __u8.
-	// - When set to 0, the "active map" is `a` & the "active length" is `aLen`.
-	// - When set to 1, the "active map" is `b` & the "active length" is `bLen`.
-	activePointer kernelVariable
-	// We save a few syscalls by caching `activePointer` value instead of reading
-	// the bpf variable.
+	a, b               kernelMap
+	aLen, bLen         kernelVariable
+	activePointer      kernelVariable
 	activePointerCache uint8
-
-	// doneCh is a channel used to notify the bpf data structures or bpf
-	// program has been closed and they can no longer be used.
-	doneCh <-chan struct{}
+	doneCh             <-chan struct{}
 }
 
-// doneCh is a channel used to notify the bpf data structures or bpf
-// program has been closed and they can no longer be used.
 func NewMap[K comparable, V any](
 	a, b *ebpf.Map,
 	aLen, bLen *ebpf.Variable,
@@ -244,13 +181,6 @@ func (m *bpfMap[K, V]) set(newMap map[K]V) error {
 		}
 	}
 
-	// -- UPDATE_BATCH
-	// Only BPF_ANY is supported, hence UPDATE_BATCH is in fact a batched PUT operation.
-	// NB: BPF_ANY is equal to 0, hence we can leave *BatchOptions{} to nil.
-	//
-	// Links:
-	// - https://github.com/torvalds/linux/blob/master/kernel/bpf/syscall.c#L1981
-	// - https://github.com/torvalds/linux/blob/master/kernel/bpf/arraymap.c#L888
 	if len(keys) > 0 {
 		if _, err := passiveMap.BatchUpdate(keys, values, nil); err != nil {
 			if !errors.Is(err, ebpf.ErrNotSupported) {
