@@ -85,6 +85,52 @@ func (v *memoryVariable) Set(value any) error {
 	return nil
 }
 
+type mapThatLosesAKeyAfterItsListing struct {
+	*memoryMap
+	lostKey string
+}
+
+func (m *mapThatLosesAKeyAfterItsListing) NextKey(key, nextKeyOut any) error {
+	err := m.memoryMap.NextKey(key, nextKeyOut)
+	if err != nil {
+		delete(m.entries, m.lostKey)
+	}
+	return err
+}
+
+func TestADeletionRemovesTheOtherKeysWhenOneKeyIsAlreadyMissing(t *testing.T) {
+	for name, batchSupported := range map[string]bool{
+		"the kernel supports batches":          true,
+		"the kernel supports only single keys": false,
+	} {
+		t.Run("deletion of keys, "+name, func(t *testing.T) {
+			active := &memoryMap{entries: map[string]uint32{"kept": 1, "ended": 2}, batchSupported: batchSupported}
+			sessions := &bpfMap[string, uint32]{a: active}
+
+			if err := sessions.BatchDelete([]string{"missing", "ended"}); err != nil {
+				t.Fatal(err)
+			}
+			if expected := map[string]uint32{"kept": 1}; !maps.Equal(active.entries, expected) {
+				t.Errorf("the active map holds %v and not %v", active.entries, expected)
+			}
+		})
+		t.Run("replacement of all entries, "+name, func(t *testing.T) {
+			passive := &memoryMap{entries: map[string]uint32{"ended": 1, "late": 2}, batchSupported: batchSupported}
+			sessions := &bpfMap[string, uint32]{
+				a: &memoryMap{}, b: &mapThatLosesAKeyAfterItsListing{memoryMap: passive, lostKey: "ended"},
+				aLen: &memoryVariable{}, bLen: &memoryVariable{}, activePointer: &memoryVariable{},
+			}
+
+			if err := sessions.Set(map[string]uint32{"new": 3}); err != nil {
+				t.Fatal(err)
+			}
+			if expected := map[string]uint32{"new": 3}; !maps.Equal(passive.entries, expected) {
+				t.Errorf("the new active map holds %v and not %v", passive.entries, expected)
+			}
+		})
+	}
+}
+
 func TestASwitchoverActivatesExactlyTheNewEntries(t *testing.T) {
 	for name, batchSupported := range map[string]bool{
 		"the kernel supports batches":          true,

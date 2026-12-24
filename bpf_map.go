@@ -104,15 +104,17 @@ func (m *bpfMap[K, V]) BatchUpdate(kv map[K]V) error {
 }
 
 func (m *bpfMap[K, V]) BatchDelete(keys []K) error {
-	active := m.getActiveMap()
-	if _, err := active.BatchDelete(keys, nil); err != nil {
-		if !errors.Is(err, ebpf.ErrNotSupported) {
+	return deleteKeys(m.getActiveMap(), keys)
+}
+
+func deleteKeys[K comparable](stored kernelMap, keys []K) error {
+	_, err := stored.BatchDelete(keys, nil)
+	if !errors.Is(err, ebpf.ErrNotSupported) && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return err
+	}
+	for _, k := range keys {
+		if err := stored.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return err
-		}
-		for _, k := range keys {
-			if err := active.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-				return err
-			}
 		}
 	}
 	return nil
@@ -169,15 +171,8 @@ func (m *bpfMap[K, V]) set(newMap map[K]V) error {
 	})
 
 	if len(toDelete) > 0 {
-		if _, err := passiveMap.BatchDelete(toDelete, nil); err != nil {
-			if !errors.Is(err, ebpf.ErrNotSupported) {
-				return err
-			}
-			for _, k := range toDelete {
-				if err := passiveMap.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-					return err
-				}
-			}
+		if err := deleteKeys(passiveMap, toDelete); err != nil {
+			return err
 		}
 	}
 
