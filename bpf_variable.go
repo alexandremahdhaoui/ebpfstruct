@@ -34,7 +34,7 @@ func NewVariable[T any](obj *ebpf.Variable, doneCh <-chan struct{}) (Variable[T]
 		return nil, flaterrors.Join(ErrEBPFObjectsMustNotBeNil, ErrCreatingNewVariable)
 	}
 
-	return &bpfVariable[T]{obj: obj}, nil
+	return &bpfVariable[T]{obj: obj, doneCh: doneCh}, nil
 }
 
 type bpfVariable[T any] struct {
