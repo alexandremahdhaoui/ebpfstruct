@@ -28,9 +28,15 @@ import (
 
 var errOfTheKernel = errors.New("the kernel refused the call")
 
-type kernelCalls struct{ untilFailure int }
+type kernelCalls struct {
+	untilFailure int
+	readByPacket func()
+}
 
 func (c *kernelCalls) failsNow() bool {
+	if c.readByPacket != nil {
+		c.readByPacket()
+	}
 	c.untilFailure--
 	return c.untilFailure == 0
 }
@@ -129,11 +135,14 @@ func TestARepeatedSetOfAMapEndsInTheWantedEntriesAfterAFailureAtAnyCall(t *testi
 				}
 			}
 
+			calls.readByPacket = func() {
+				if activePointer.value == uint8(0) && !maps.Equal(a.entries, first) {
+					t.Fatalf("around a failure at call %d with batches %t a packet reads %v before the switchover and not %v",
+						failingCall, batchSupported, a.entries, first)
+				}
+			}
 			calls.untilFailure = failingCall
 			err := sessions.Set(failed)
-			if err != nil && !maps.Equal(a.entries, first) {
-				t.Errorf("a failure at call %d changed the active map to %v", failingCall, a.entries)
-			}
 			calls.untilFailure = 0
 
 			if err := sessions.Set(repeated); err != nil {
@@ -176,11 +185,14 @@ func TestARepeatedSetOfAnArrayEndsInTheWantedValuesAfterAFailureAtAnyCall(t *tes
 				}
 				slotsBefore := slices.Clone(a.slots)
 
+				calls.readByPacket = func() {
+					if activePointer.value == uint8(0) && !slices.Equal(a.slots, slotsBefore) {
+						t.Fatalf("around a failure at call %d with batches %t a packet reads %q before the switchover and not %q",
+							failingCall, batchSupported, a.slots, slotsBefore)
+					}
+				}
 				calls.untilFailure = failingCall
 				err := backends.Set(failed)
-				if err != nil && !slices.Equal(a.slots, slotsBefore) {
-					t.Errorf("a failure at call %d changed the active array to %q", failingCall, a.slots)
-				}
 				calls.untilFailure = 0
 
 				if err := backends.Set(repeated); err != nil {
