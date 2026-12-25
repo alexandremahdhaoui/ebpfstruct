@@ -50,7 +50,7 @@ func NewVariable[T any](obj *ebpf.Variable, doneCh <-chan struct{}) (Variable[T]
 }
 
 type bpfVariable[T any] struct {
-	obj *ebpf.Variable
+	obj kernelVariable
 	// doneCh is a channel used to notify the bpf data structures or bpf
 	// program has been closed and they can no longer be used.
 	doneCh <-chan struct{}

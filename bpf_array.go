@@ -56,8 +56,6 @@ func NewArray[T any](
 	return &bpfArray[T]{
 		a:                  a,
 		b:                  b,
-		aLenCache:          0,
-		bLenCache:          0,
 		aLen:               aLen,
 		bLen:               bLen,
 		activePointer:      activePointer,
@@ -67,12 +65,12 @@ func NewArray[T any](
 }
 
 type bpfArray[T any] struct {
-	a, b                 kernelMap
-	aLen, bLen           kernelVariable
-	aLenCache, bLenCache uint32
-	activePointer        kernelVariable
-	activePointerCache   uint8
-	doneCh               <-chan struct{}
+	a, b                   kernelMap
+	aLen, bLen             kernelVariable
+	aUsedSlots, bUsedSlots uint32
+	activePointer          kernelVariable
+	activePointerCache     uint8
+	doneCh                 <-chan struct{}
 }
 
 func (arr *bpfArray[T]) Done() <-chan struct{} {
@@ -117,6 +115,10 @@ func (arr *bpfArray[T]) set(values []T) error {
 	}
 
 	passiveMap := arr.getPassiveMap()
+	usedSlots := arr.usedSlotsOfThePassiveMap()
+	oldLen := *usedSlots
+	newLen := uint32(len(values))
+	*usedSlots = max(oldLen, newLen)
 
 	if _, err := passiveMap.BatchUpdate(keys, values, nil); err != nil {
 		if !errors.Is(err, ebpf.ErrNotSupported) {
@@ -128,9 +130,6 @@ func (arr *bpfArray[T]) set(values []T) error {
 			}
 		}
 	}
-
-	oldLen := arr.getPassiveLenFromCache()
-	newLen := uint32(len(values))
 
 	if oldLen > newLen {
 		keys := make([]uint32, 0, oldLen-newLen)
@@ -152,11 +151,8 @@ func (arr *bpfArray[T]) set(values []T) error {
 		}
 	}
 
-	if err := arr.setPassiveLen(newLen); err != nil {
-		return err
-	}
-
-	return nil
+	*usedSlots = newLen
+	return arr.setPassiveLen(newLen)
 }
 
 func (arr *bpfArray[T]) switchover() error {
@@ -175,24 +171,16 @@ func (arr *bpfArray[T]) getPassiveMap() kernelMap {
 	return arr.a
 }
 
-func (arr *bpfArray[T]) getPassiveLenFromCache() uint32 {
+func (arr *bpfArray[T]) usedSlotsOfThePassiveMap() *uint32 {
 	if arr.activePointerCache == 0 {
-		return arr.bLenCache
+		return &arr.bUsedSlots
 	}
-	return arr.aLenCache
+	return &arr.aUsedSlots
 }
 
 func (arr *bpfArray[T]) setPassiveLen(newLen uint32) error {
 	if arr.activePointerCache == 0 {
-		if err := arr.bLen.Set(newLen); err != nil {
-			return err
-		}
-		arr.bLenCache = newLen
-		return nil
+		return arr.bLen.Set(newLen)
 	}
-	if err := arr.aLen.Set(newLen); err != nil {
-		return err
-	}
-	arr.aLenCache = newLen
-	return nil
+	return arr.aLen.Set(newLen)
 }
